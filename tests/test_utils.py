@@ -1,6 +1,7 @@
 """Test utility functions"""
 
 import asyncio
+import os
 import sys
 
 import pytest
@@ -150,6 +151,57 @@ class TestIPCPath:
 
         if path:
             assert "discord-ipc-" in path
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows-specific test")
+    def test_windows_probe_leaves_single_instance_pipe_free(self):
+        """Finding a pipe must not use up its only listening instance (#279)"""
+        import _winapi  # type: ignore[import-not-found]
+
+        from pypresence.utils import get_ipc_path
+
+        pipe = 9
+        name = rf"\\.\pipe\discord-ipc-{pipe}"
+        if any(
+            e.name.startswith(f"discord-ipc-{pipe}") for e in os.scandir(r"\\?\pipe")
+        ):
+            pytest.skip(f"discord-ipc-{pipe} is already in use")
+
+        # Like Discord's Phoenix client: one listening instance, and none put up
+        # again until the server reconnects, so a probe that opens it leaves it busy.
+        server = _winapi.CreateNamedPipe(
+            name,
+            _winapi.PIPE_ACCESS_DUPLEX,
+            _winapi.PIPE_WAIT,  # byte mode, the default
+            1,
+            4096,
+            4096,
+            0,
+            _winapi.NULL,
+        )
+        try:
+            assert get_ipc_path(pipe) == rf"\\?\pipe\discord-ipc-{pipe}"
+            assert get_ipc_path(pipe) == rf"\\?\pipe\discord-ipc-{pipe}"
+
+            # The instance is still free for the real connection.
+            client = _winapi.CreateFile(
+                name,
+                _winapi.GENERIC_READ | _winapi.GENERIC_WRITE,
+                0,
+                _winapi.NULL,
+                _winapi.OPEN_EXISTING,
+                0,
+                _winapi.NULL,
+            )
+            _winapi.CloseHandle(client)
+        finally:
+            _winapi.CloseHandle(server)
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows-specific test")
+    def test_windows_missing_pipe_is_not_found(self):
+        """A pipe name with no server is reported as not working"""
+        from pypresence.utils import test_ipc_path
+
+        assert not test_ipc_path(rf"\\?\pipe\discord-ipc-missing-{os.getpid()}")
 
     def test_get_ipc_path_with_pipe_number(self):
         """Test IPC path with specific pipe number"""
